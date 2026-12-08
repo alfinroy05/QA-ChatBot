@@ -1,44 +1,42 @@
 
 import os
 import warnings
-import bs4
 
 from dotenv import load_dotenv
 from colorama import Fore
-
-
-from operator import itemgetter
 
 from langchain_google_genai import (
     ChatGoogleGenerativeAI,
     GoogleGenerativeAIEmbeddings
 )
 
-from langsmith import Client
 from langchain_community.document_loaders import WebBaseLoader
 from langchain_community.vectorstores import Chroma
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
-
-from utils import format_qa_pair, format_qa_pairs
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnablePassthrough
+from langchain_core.load import dumps, loads
 
 
 warnings.filterwarnings("ignore")
 
 load_dotenv()
 
-
 # CHECK GEMINI API KEY
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 if not GEMINI_API_KEY:
-    raise ValueError(
-        "Gemini API key not found. Please check your .env file."
-    )
+    raise ValueError("Gemini API key not found. Check your .env file.")
+
+# USER AGENT
+
+os.environ["USER_AGENT"] = os.getenv(
+    "USER_AGENT", "MyRAGProject/1.0"
+)
 
 
 # LLM
@@ -50,25 +48,54 @@ llm = ChatGoogleGenerativeAI(
 )
 
 
-# LOAD DOCUMENTS
+# MULTI-QUERY PROMPT
+
+template = """You are an AI language model assistant. Your task is to generate five
+different versions of the given user question to retrieve relevant documents from a vector
+database. By generating multiple perspectives on the user question, your goal is to help
+the user overcome some of the limitations of distance-based similarity search.
+
+Provide these alternative questions separated by newlines.
+
+Original question: {question}
+"""
+
+multi_query_prompt = ChatPromptTemplate.from_template(template)
+
+
+# GENERATION PROMPT
+
+rag_template = """Answer the following question based on this context:
+
+{context}
+
+Question: {question}
+
+Answer:
+"""
+
+rag_prompt = ChatPromptTemplate.from_template(rag_template)
+
+
+# INDEXING
+
+# Load blog without restricting HTML classes
 
 loader = WebBaseLoader(
-    "https://blog.langchain.dev/reflection-agents/"
+    web_paths=("https://blog.langchain.dev/deconstructing-rag/",)
 )
 
 blog_docs = loader.load()
 
 print("Documents loaded:", len(blog_docs))
 
-if not blog_docs or not any(doc.page_content.strip() for doc in blog_docs):
-    raise ValueError(
-        "No document content was loaded. Please check the webpage URL."
-    )
+# Check whether webpage content was extracted
 
-print("Document length:", len(blog_docs[0].page_content))
+if not blog_docs or not blog_docs[0].page_content.strip():
+    raise ValueError("No webpage text extracted. Check the URL or webpage access.")
 
 
-# SPLIT DOCUMENTS
+# Split documents
 
 text_splitter = RecursiveCharacterTextSplitter(
     chunk_size=300,
@@ -80,12 +107,10 @@ splits = text_splitter.split_documents(blog_docs)
 print("Number of chunks:", len(splits))
 
 if not splits:
-    raise ValueError(
-        "No text chunks were created. Check the loaded documents."
-    )
+    raise ValueError("No document chunks created.")
 
 
-# CREATE EMBEDDINGS
+# CREATE GEMINI EMBEDDINGS
 
 embeddings = GoogleGenerativeAIEmbeddings(
     model="gemini-embedding-001",
@@ -104,43 +129,16 @@ vectorstore = Chroma.from_documents(
     embedding=embeddings
 )
 
-
-# CREATE RETRIEVER
-
-retriever = vectorstore.as_retriever(
-    search_kwargs={"k": 3}
-)
+retriever = vectorstore.as_retriever()
 
 
-# HELPER FUNCTION TO FORMAT DOCUMENTS
+# RETRIEVAL: MULTI-QUERY
 
-def format_docs(docs):
-    return "\n\n".join(
-        document.page_content for document in docs
-    )
+def generate_multi_queries():
+    """Generate multiple queries given a user input."""
 
-
-# 1. DECOMPOSITION
-
-template = """You are a helpful assistant trained to generate
-multiple sub-questions related to an input question.
-
-The goal is to break down the input into a set of sub-problems
-or sub-questions that can be answered in isolation.
-
-Generate multiple search queries related to: {question}
-
-Output (3 queries):
-"""
-
-prompt_decomposition = ChatPromptTemplate.from_template(template)
-
-
-def generate_sub_questions(user_query):
-    """Generate sub-questions based on the user's query."""
-
-    generate_queries_decomposition = (
-        prompt_decomposition
+    return (
+        multi_query_prompt
         | llm
         | StrOutputParser()
         | (lambda x: [
@@ -150,179 +148,68 @@ def generate_sub_questions(user_query):
         ])
     )
 
-    sub_questions = generate_queries_decomposition.invoke(
+
+# REMOVE DUPLICATE DOCUMENTS
+
+def get_unique_union(documents: list[list]):
+    """Combine retrieved documents and remove duplicates."""
+
+    flattened_docs = [
+        dumps(doc)
+        for sublist in documents
+        for doc in sublist
+    ]
+
+    unique_docs = list(set(flattened_docs))
+
+    return [
+        loads(doc)
+        for doc in unique_docs
+    ]
+
+
+# FORMAT DOCUMENTS
+
+def format_docs(docs):
+    """Convert retrieved documents into a single text."""
+
+    return "\n\n".join(
+        doc.page_content
+        for doc in docs
+    )
+
+
+# QUERY
+
+def query(user_query):
+
+    # Retrieval Multi-Query Chain
+
+    retrieval_chain = (
+        generate_multi_queries()
+        | retriever.map()
+        | get_unique_union
+    )
+
+    docs = retrieval_chain.invoke(
         {"question": user_query}
     )
 
-    questions_str = "\n".join(sub_questions)
-
     print(
-        Fore.MAGENTA
-        + "===== SUBQUESTIONS: ====="
-        + Fore.RESET
+        f"{Fore.CYAN}{len(docs)} documents retrieved{Fore.RESET}"
     )
 
-    print(Fore.WHITE + questions_str + Fore.RESET + "\n")
+    # Generation Chain
 
-    return sub_questions
-
-
-# 2. ANSWER SUBQUESTIONS RECURSIVELY
-
-template = """Here is the question you need to answer:
-
----
-{sub_question}
----
-
-Here are any available background question + answer pairs:
-
----
-{q_a_pairs}
----
-
-Here is additional context relevant to the question:
-
----
-{context}
----
-
-Use the above context and any background question + answer pairs
-to answer the question:
-
-{sub_question}
-"""
-
-prompt_qa = ChatPromptTemplate.from_template(template)
-
-
-def generate_qa_pairs(sub_questions):
-    """Generate Q&A pairs using previous answers as background."""
-
-    q_a_pairs = ""
-
-    for sub_question in sub_questions:
-
-        generate_qa = (
-            {
-                "context": itemgetter("sub_question")
-                | retriever
-                | format_docs,
-
-                "sub_question": itemgetter("sub_question"),
-
-                "q_a_pairs": itemgetter("q_a_pairs")
-            }
-            | prompt_qa
-            | llm
-            | StrOutputParser()
-        )
-
-        answer = generate_qa.invoke(
-            {
-                "sub_question": sub_question,
-                "q_a_pairs": q_a_pairs
-            }
-        )
-
-        q_a_pair = format_qa_pair(sub_question, answer)
-
-        q_a_pairs = q_a_pairs + "\n---\n" + q_a_pair
-
-    return q_a_pairs
-
-
-# 3. ANSWER EACH SUBQUESTION INDIVIDUALLY USING RAG
-
-# RAG prompt from LangChain Hub
-
-client = Client()
-
-prompt_rag = client.pull_prompt(
-    "rlm/rag-prompt",
-    dangerously_pull_public_prompt=True
-)
-
-
-def retrieve_and_rag(prompt_rag, sub_questions):
-    """Retrieve documents and generate answers for each sub-question."""
-
-    rag_results = []
-
-    for sub_question in sub_questions:
-
-        retrieved_docs = retriever.invoke(sub_question)
-
-        answer_chain = (
-            prompt_rag
-            | llm
-            | StrOutputParser()
-        )
-
-        answer = answer_chain.invoke(
-            {
-                "question": sub_question,
-                "context": format_docs(retrieved_docs)
-            }
-        )
-
-        rag_results.append(answer)
-
-    return rag_results, sub_questions
-
-
-# 4. SUMMARIZE AND ANSWER THE ORIGINAL QUESTION
-
-template = """Here is a set of question and answer pairs:
-
-{context}
-
-Use these to synthesize a complete answer to the original question:
-
-{question}
-"""
-
-prompt = ChatPromptTemplate.from_template(template)
-
-
-# MAIN QUERY FUNCTION
-
-def query(user_query):
-    """Generate a final answer using decomposition and RAG."""
-
-    # Generate smaller questions
-    sub_questions = generate_sub_questions(user_query)
-
-    # Generate sequential Q&A pairs
-    q_a_pairs = generate_qa_pairs(sub_questions)
-
-    # Retrieve documents and answer each sub-question
-    answers, questions = retrieve_and_rag(
-        prompt_rag,
-        sub_questions
-    )
-
-    # Format individual RAG answers
-    rag_context = format_qa_pairs(questions, answers)
-
-    # Combine both sets of Q&A information
-    context = (
-        "Sequential Q&A pairs:\n"
-        + q_a_pairs
-        + "\n\nIndividual RAG answers:\n"
-        + rag_context
-    )
-
-    # Generate final answer
     final_rag_chain = (
-        prompt
+        {
+            "context": lambda x: format_docs(docs),
+            "question": RunnablePassthrough()
+        }
+        | rag_prompt
         | llm
         | StrOutputParser()
     )
 
-    return final_rag_chain.invoke(
-        {
-            "question": user_query,
-            "context": context
-        }
-    )
+    return final_rag_chain.invoke(user_query)
+
