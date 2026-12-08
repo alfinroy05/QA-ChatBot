@@ -1,0 +1,26 @@
+
+# Virtual environments
+env/
+.venv/
+venv/
+
+# Environment variables and API keys
+.env
+.env.*
+
+# Allow an example environment file
+!.env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# IDE settings
+.vscode/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Local vector database
+chroma_db/
