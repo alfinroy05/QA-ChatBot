@@ -25,18 +25,18 @@ warnings.filterwarnings("ignore")
 
 load_dotenv()
 
+# USER AGENT
+os.environ["USER_AGENT"] = os.getenv(
+    "USER_AGENT", "MyRAGProject/1.0"
+)
+
+
 # CHECK GEMINI API KEY
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 if not GEMINI_API_KEY:
     raise ValueError("Gemini API key not found. Check your .env file.")
-
-# USER AGENT
-
-os.environ["USER_AGENT"] = os.getenv(
-    "USER_AGENT", "MyRAGProject/1.0"
-)
 
 
 # LLM
@@ -48,24 +48,22 @@ llm = ChatGoogleGenerativeAI(
 )
 
 
-# MULTI-QUERY PROMPT
+# MULTI-QUERY GENERATION PROMPT
 
-template = """You are an AI language model assistant. Your task is to generate five
-different versions of the given user question to retrieve relevant documents from a vector
-database. By generating multiple perspectives on the user question, your goal is to help
-the user overcome some of the limitations of distance-based similarity search.
+template = """You are a helpful assistant that generates multiple search
+queries based on a single input query.
 
-Provide these alternative questions separated by newlines.
+Generate multiple search queries related to: {question}
 
-Original question: {question}
+Output (4 queries):
 """
 
-multi_query_prompt = ChatPromptTemplate.from_template(template)
+prompt_rag_fusion = ChatPromptTemplate.from_template(template)
 
 
 # GENERATION PROMPT
 
-rag_template = """Answer the following question based on this context:
+prompt_template = """Answer the following question based on this context:
 
 {context}
 
@@ -74,12 +72,12 @@ Question: {question}
 Answer:
 """
 
-rag_prompt = ChatPromptTemplate.from_template(rag_template)
+prompt = ChatPromptTemplate.from_template(prompt_template)
 
 
 # INDEXING
 
-# Load blog without restricting HTML classes
+# Load blog
 
 loader = WebBaseLoader(
     web_paths=("https://blog.langchain.dev/deconstructing-rag/",)
@@ -89,10 +87,8 @@ blog_docs = loader.load()
 
 print("Documents loaded:", len(blog_docs))
 
-# Check whether webpage content was extracted
-
 if not blog_docs or not blog_docs[0].page_content.strip():
-    raise ValueError("No webpage text extracted. Check the URL or webpage access.")
+    raise ValueError("No webpage text extracted. Check the URL.")
 
 
 # Split documents
@@ -117,10 +113,6 @@ embeddings = GoogleGenerativeAIEmbeddings(
     google_api_key=GEMINI_API_KEY
 )
 
-test_embedding = embeddings.embed_query("Hello Gemini")
-
-print("Embedding length:", len(test_embedding))
-
 
 # CREATE VECTOR DATABASE
 
@@ -132,46 +124,61 @@ vectorstore = Chroma.from_documents(
 retriever = vectorstore.as_retriever()
 
 
-# RETRIEVAL: MULTI-QUERY
+# RETRIEVAL: GENERATE MULTIPLE QUERIES
 
-def generate_multi_queries():
-    """Generate multiple queries given a user input."""
-
-    return (
-        multi_query_prompt
-        | llm
-        | StrOutputParser()
-        | (lambda x: [
-            line.strip()
-            for line in x.split("\n")
-            if line.strip()
-        ])
-    )
+generate_queries = (
+    prompt_rag_fusion
+    | llm
+    | StrOutputParser()
+    | (lambda x: [
+        line.strip()
+        for line in x.split("\n")
+        if line.strip()
+    ])
+)
 
 
-# REMOVE DUPLICATE DOCUMENTS
+# RECIPROCAL RANK FUSION
 
-def get_unique_union(documents: list[list]):
-    """Combine retrieved documents and remove duplicates."""
+def reciprocal_rank_fusion(results: list[list], k=60):
+    """Combine multiple ranked document lists using RRF."""
 
-    flattened_docs = [
-        dumps(doc)
-        for sublist in documents
-        for doc in sublist
+    # Initialize dictionary to store fused scores
+    fused_scores = {}
+
+    # Iterate through each list of ranked documents
+    for docs in results:
+
+        # Iterate through each document and its rank
+        for rank, doc in enumerate(docs):
+
+            # Serialize document
+            doc_str = dumps(doc)
+
+            # Initialize score if document is new
+            if doc_str not in fused_scores:
+                fused_scores[doc_str] = 0
+
+            # Calculate and accumulate RRF score
+            fused_scores[doc_str] += 1 / (rank + k)
+
+    # Sort documents by fused score
+    reranked_results = [
+        (loads(doc), score)
+        for doc, score in sorted(
+            fused_scores.items(),
+            key=lambda x: x[1],
+            reverse=True
+        )
     ]
 
-    unique_docs = list(set(flattened_docs))
-
-    return [
-        loads(doc)
-        for doc in unique_docs
-    ]
+    return reranked_results
 
 
 # FORMAT DOCUMENTS
 
 def format_docs(docs):
-    """Convert retrieved documents into a single text."""
+    """Convert documents into a single text."""
 
     return "\n\n".join(
         doc.page_content
@@ -183,33 +190,41 @@ def format_docs(docs):
 
 def query(user_query):
 
-    # Retrieval Multi-Query Chain
+    # RETRIEVAL AND RAG FUSION CHAIN
 
-    retrieval_chain = (
-        generate_multi_queries()
+    retrieval_chain_rag_fusion = (
+        generate_queries
         | retriever.map()
-        | get_unique_union
+        | reciprocal_rank_fusion
     )
 
-    docs = retrieval_chain.invoke(
+    # Retrieve and rerank documents
+
+    docs_with_scores = retrieval_chain_rag_fusion.invoke(
         {"question": user_query}
     )
 
     print(
-        f"{Fore.CYAN}{len(docs)} documents retrieved{Fore.RESET}"
+        f"{Fore.CYAN}{len(docs_with_scores)} documents retrieved{Fore.RESET}"
     )
 
-    # Generation Chain
+    # Extract only Document objects from (Document, score) tuples
+
+    docs = [
+        doc
+        for doc, score in docs_with_scores
+    ]
+
+    # GENERATION CHAIN
 
     final_rag_chain = (
         {
             "context": lambda x: format_docs(docs),
             "question": RunnablePassthrough()
         }
-        | rag_prompt
+        | prompt
         | llm
         | StrOutputParser()
     )
 
     return final_rag_chain.invoke(user_query)
-
