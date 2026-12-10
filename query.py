@@ -1,295 +1,156 @@
 
-import os
-import warnings
-
+import bs4
 from dotenv import load_dotenv
-from colorama import Fore
-
-from langchain_google_genai import (
-    ChatGoogleGenerativeAI,
-    GoogleGenerativeAIEmbeddings,
-)
-
+from langchain_classic import hub
 from langchain_community.tools.tavily_search import TavilySearchResults
-from langchain_community.document_loaders import WebBaseLoader
-from langchain_community.vectorstores import Chroma
-
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.output_parsers import StrOutputParser
-from langchain_core.pydantic_v1 import BaseModel, Field
+from langchain_core.prompts import (
+    ChatPromptTemplate,
+    HumanMessagePromptTemplate,
+    SystemMessagePromptTemplate,
+)
+from langsmith import Client
 
+from langchain_community.document_loaders import WebBaseLoader
+from langchain_community.vectorstores import Chroma
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnablePassthrough
+
+from langchain_core.output_parsers import StrOutputParser
+from operator import itemgetter
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
+from langchain_core.load import dumps, loads
+from pydantic import BaseModel, Field
+
+from colorama import Fore
+import warnings
 warnings.filterwarnings("ignore")
 
-# Load environment variables
 load_dotenv()
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
-
-if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY is missing from .env")
-
-if not TAVILY_API_KEY:
-    raise ValueError("TAVILY_API_KEY is missing from .env")
-
-os.environ["TAVILY_API_KEY"] = TAVILY_API_KEY
-os.environ["USER_AGENT"] = os.getenv("USER_AGENT", "MyRAGProject/1.0")
-
-
-# Gemini LLM
 llm = ChatGoogleGenerativeAI(
     model="gemini-3.5-flash-lite",
-    google_api_key=GEMINI_API_KEY,
     temperature=0
 )
 
-
 #### INDEXING ####
-
 urls = [
-    "https://blog.langchain.dev/deconstructing-rag/",
+    "http://blog.langchain.dev/deconstructing-rag",
     "https://blog.langchain.dev/enhancing-rag-based-applications-accuracy-by-constructing-and-leveraging-knowledge-graphs/",
     "https://blog.langchain.dev/graph-based-metadata-filtering-for-improving-vector-search-in-rag-applications/",
 ]
 
 docs = [WebBaseLoader(url).load() for url in urls]
-
-# Flatten the nested list
 docs_list = [item for sublist in docs for item in sublist]
 
 text_splitter = RecursiveCharacterTextSplitter.from_tiktoken_encoder(
-    chunk_size=250,
-    chunk_overlap=0
+    chunk_size=500, chunk_overlap=0
 )
-
 doc_splits = text_splitter.split_documents(docs_list)
-
-if not doc_splits:
-    raise ValueError("No document chunks created. Check the webpage URLs.")
-
-# Gemini embeddings
-embeddings = GoogleGenerativeAIEmbeddings(
-    model="gemini-embedding-001",
-    google_api_key=GEMINI_API_KEY
-)
 
 vectorstore = Chroma.from_documents(
     documents=doc_splits,
     collection_name="rag-chroma",
-    embedding=embeddings,
+    embedding=GoogleGenerativeAIEmbeddings(
+        model="gemini-embedding-001"
+    ),
 )
-
 retriever = vectorstore.as_retriever()
 
 
-#### RETRIEVAL GRADER ####
-
+#### Retrieval Grader : Retrieval Evaluator ####
 class GradeDocuments(BaseModel):
     """Binary score for relevance check on retrieved documents."""
 
-    binary_score: str = Field(
-        description="Documents are relevant to the question: 'yes' or 'no'"
-    )
+    binary_score: str = Field(description="Documents are relevant to the question, 'yes' or 'no'")
+
+    def get_score(self) -> str:
+        """Return the binary score as a string."""
+        return self.binary_score
 
 
-# Gemini structured output
+def get_score(self) -> str:
+    """Return the binary score as a string."""
+    return self.binary_score
+
+# LLM with function call 
 structured_llm_grader = llm.with_structured_output(GradeDocuments)
 
+# Prompt 
+system_template = """You are an evaluator determining the relevance of a retrieved {documents} to a user's query {question}.If the document contains keyword(s) or semantic meaning related to the question, mark it as relevant.Assign a binary score of 'yes' or 'no' to indicate the document's relevance to the question."""
 
-# Grader prompt
-grader_prompt = ChatPromptTemplate.from_messages([
-    (
-        "system",
-        """You are an evaluator determining the relevance of a retrieved document
-        to a user's question.
+system_message_prompt = SystemMessagePromptTemplate.from_template(system_template)
+human_message_prompt = HumanMessagePromptTemplate.from_template(
+    input_variables=["documents", "question"],
+    template="{question}",
+)
+grader_prompt = ChatPromptTemplate.from_messages(
+    [system_message_prompt, human_message_prompt]
+)
 
-        If the document contains keywords or semantic meaning related to the
-        question, mark it as relevant.
+### Question Re-writer - Knowledge Refinement ####
+# Prompt 
+prompt_template = """Given a user input {question}, your task is re-write or rephrase the question to optimize the query in order to imprive the content generation"""
 
-        Assign a binary score of 'yes' or 'no'."""
-    ),
-    (
-        "human",
-        "Question: {question}\n\nDocument: {documents}"
-    )
-])
+system_prompt = SystemMessagePromptTemplate.from_template(prompt_template)
+human_prompt = HumanMessagePromptTemplate.from_template(
+    input_variables=["question"],
+    template="{question}",
+)
+re_write_prompt = ChatPromptTemplate.from_messages(
+    [system_prompt, human_prompt]
+)
 
+### Web Search Tool - Knowledge Searching ####
+web_search_tool = TavilySearchResults(k=3) 
 
-def get_score(result: GradeDocuments) -> str:
-    return result.binary_score
+#### Generate Answer  ####
+# Prompt
+client = Client()
+prompt = client.pull_prompt(
+    "rlm/rag-prompt",
+    dangerously_pull_public_prompt=True
+)
 
-
-#### QUESTION REWRITER ####
-
-re_write_prompt = ChatPromptTemplate.from_messages([
-    (
-        "system",
-        """Given a user's question, rewrite or rephrase it to optimize
-        the query for retrieving relevant information and generating
-        a better answer."""
-    ),
-    (
-        "human",
-        "{question}"
-    )
-])
-
-
-#### WEB SEARCH TOOL ####
-
-web_search_tool = TavilySearchResults(k=3)
-
-
-#### GENERATE ANSWER ####
-
-# Local RAG prompt instead of hub.pull()
-rag_prompt = ChatPromptTemplate.from_messages([
-    (
-        "system",
-        """You are an assistant answering questions using the provided context.
-
-        Use the context to answer the question.
-        If the context does not contain enough information, say so.
-        Do not make up information.
-
-        Context:
-        {context}"""
-    ),
-    (
-        "human",
-        "{question}"
-    )
-])
-
-
-#### RETRIEVE AND ASSESS ####
-
-def assess_retrieved_docs(query):
-    """Retrieve and assess the relevance of documents."""
-
-    retrieval_grader = (
-        grader_prompt
-        | structured_llm_grader
-        | get_score
-    )
-
-    docs = retriever.invoke(query)
-
-    if not docs:
-        return "no", []
-
-    # Grade the first retrieved document
+# Retrieve and assess
+def assess_retrieved_docs(query, documents=[]):
+    """Retrieve and assess the relevance of documents to a given query."""
+    retrieval_grader = grader_prompt | structured_llm_grader | get_score
+    docs = retriever.invoke(query) 
     doc_txt = docs[0].page_content
-
-    binary_score = retrieval_grader.invoke({
-        "question": query,
-        "documents": doc_txt
-    })
-
+    binary_score = retrieval_grader.invoke({"question": query, "documents": doc_txt})
     return binary_score, docs
 
-
-#### REWRITE AND OPTIMIZE ####
-
+# Rewrite and optimize 
 def rewrite_query(query):
-    """Rewrite and optimize the user query."""
+    """Rewrite and optimize a given user query for the model."""
+    question_rewriter = re_write_prompt | llm | StrOutputParser()
+    return question_rewriter.invoke({"question": query})
 
-    question_rewriter = (
-        re_write_prompt
-        | llm
-        | StrOutputParser()
-    )
-
-    return question_rewriter.invoke({
-        "question": query
-    })
-
-
-#### SEARCH THE WEB ####
-
+# Search the web
 def search_web(query):
-    """Search the web for additional information."""
-
-    search_results = web_search_tool.invoke({
-        "query": query
-    })
-
-    print(search_results)
-
-    web_results = "\n\n".join(
-        [d["content"] for d in search_results]
-    )
-
-    return Document(page_content=web_results)
-
-
-#### FORMAT DOCUMENTS ####
-
-def format_docs(docs):
-
-    if isinstance(docs, Document):
-        docs = [docs]
-
-    return "\n\n".join(
-        doc.page_content for doc in docs
-    )
-
-
-#### GENERATE ANSWER ####
+    """Search the web for complimentary information."""
+    docs = web_search_tool.invoke({"query": query})
+    print(docs)
+    web_docs = "\n".join([d["content"] for d in docs])
+    return Document(page_content=web_docs)
 
 def generate_answer(docs, query):
-
-    rag_chain = (
-        rag_prompt
-        | llm
-        | StrOutputParser()
-    )
-
-    context = format_docs(docs)
-
-    return rag_chain.invoke({
-        "context": context,
-        "question": query
-    })
-
-
-#### MAIN QUERY FUNCTION ####
+    # Chain
+    rag_chain = prompt | llm | StrOutputParser()
+    # Run
+    return rag_chain.invoke({"context": docs, "question": query})
 
 def query(query):
-    """Retrieve, grade, rewrite, and generate an answer."""
-
+    """Query the model with a question and assess the relevance of retrieved documents."""
+    # question = "RAG"
     binary_score, docs = assess_retrieved_docs(query)
-
-    print(f"Relevance score: {binary_score}")
-
-    print(
-        f"{Fore.YELLOW}Rewriting the query for content generation."
-        f"{Fore.RESET}"
-    )
-
-    optimized_query = rewrite_query(query)
-
     if binary_score == "no":
-
-        print(
-            f"{Fore.MAGENTA}Retrieved documents are irrelevant. "
-            f"Searching the web for additional information."
-            f"{Fore.RESET}"
-        )
-
-        docs = search_web(optimized_query)
-
+        print(f"{Fore.MAGENTA}Retrieved documents are irrelevant. Searching the web for additional information.")
+        docs = search_web(query)
+    # Rewrite and optimize the query
+    print(f"{Fore.YELLOW}Rewriting the query for content generation.")
+    optimized_query = rewrite_query(query)
+    print(f"Relevance score: {binary_score}")
     return generate_answer(docs, optimized_query)
-
-
-# Run the program
-if __name__ == "__main__":
-
-    user_query = input("Enter your question: ")
-
-    answer = query(user_query)
-
-    print("\n===== FINAL ANSWER =====\n")
-    print(answer)
